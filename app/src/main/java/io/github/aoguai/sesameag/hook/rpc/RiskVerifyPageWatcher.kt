@@ -167,12 +167,22 @@ object RiskVerifyPageWatcher {
                 RiskControlGuard.onExternalVerificationSignal(TAG, "H5 页面验证: $summary")
             }.onFailure { Log.printStackTrace(TAG, "页面验证信号处理失败", it) }
         }
-        if (BaseModel.captchaAutoSolve.value == true &&
-            io.github.aoguai.sesameag.hook.captcha.CaptchaAutoSolver.shouldAttempt()
-        ) {
-            runCatching {
-                io.github.aoguai.sesameag.hook.captcha.CaptchaAutoSolver.solveOnce("h5_verify_page")
-            }.onFailure { Log.printStackTrace(TAG, "自动过滑块调度失败", it) }
+        if (BaseModel.captchaAutoSolve.value == true) {
+            // 后台时验证页是"看不见的"：要么系统拦截了 Activity 启动，要么 WebView 不渲染。
+            // 这种情况下强行注入触摸没有意义，标记为待验证，等回到前台再试一次。
+            val foreground = runCatching {
+                io.github.aoguai.sesameag.hook.ApplicationResumeCoordinator.isHostAppForeground()
+            }.getOrDefault(false)
+            if (!foreground) {
+                trace("验证页出现但应用在后台，跳过自动过滑块（等回前台再试）task=${currentTaskLabel()} url=$summary")
+                runCatching {
+                    RiskControlGuard.markPendingVerification("background_verify_page: $summary")
+                }.onFailure { Log.printStackTrace(TAG, "标记待验证失败", it) }
+            } else if (io.github.aoguai.sesameag.hook.captcha.CaptchaAutoSolver.shouldAttempt()) {
+                runCatching {
+                    io.github.aoguai.sesameag.hook.captcha.CaptchaAutoSolver.solveOnce("h5_verify_page")
+                }.onFailure { Log.printStackTrace(TAG, "自动过滑块调度失败", it) }
+            }
         }
     }
 

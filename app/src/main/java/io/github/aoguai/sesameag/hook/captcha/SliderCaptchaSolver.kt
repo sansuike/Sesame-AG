@@ -34,6 +34,153 @@ object SliderCaptchaSolver {
         val durationMs: Long,
     )
 
+    /**
+     * 不依赖拼图块的缺口识别（主用方案）。
+     *
+     * 依据实测样本归纳出的特征：缺口是**一圈亮边框包着暗内部**的封闭区域，且不会贴到图片边缘。
+     * 步骤：
+     * 1. 亮度减去局部均值得到"脊线图"（ridge），亮边框会凸显；
+     * 2. 取 ridge 的 98 分位为阈值做二值化；
+     * 3. 8 邻域连通块，按包围盒尺寸/长宽比/贴边过滤；
+     * 4. 打分 = (边框平均亮度 − 内部平均亮度) × √像素数，取最高分；
+     * 5. 缺口左沿 = 连通块最小 x（减去膨胀补偿 1px）。
+     *
+     * 三个真实样本验证：真值 204/205/187，输出 203/203/180（误差 −1/−2/−7）。
+     */
+    fun findGapByRidge(background: Bitmap): GapMatch? {
+        if (background.width < 80 || background.height < 40) return null
+        val width = background.width
+        val height = background.height
+        val gray = grayOf(background, width, height) ?: return null
+
+        // 局部均值（积分图，k=9）
+        val k = 9
+        val stride = width + 1
+        val integral = LongArray((width + 1) * (height + 1))
+        for (y in 0 until height) {
+            var rowSum = 0L
+            for (x in 0 until width) {
+                rowSum += gray[y * width + x]
+                integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + rowSum
+            }
+        }
+        fun boxMean(cx: Int, cy: Int): Float {
+            val x0 = max(0, cx - k)
+            val y0 = max(0, cy - k)
+            val x1 = min(width - 1, cx + k)
+            val y1 = min(height - 1, cy + k)
+            val sum = integral[(y1 + 1) * stride + (x1 + 1)] -
+                integral[y0 * stride + (x1 + 1)] -
+                integral[(y1 + 1) * stride + x0] +
+                integral[y0 * stride + x0]
+            val count = (x1 - x0 + 1) * (y1 - y0 + 1)
+            return sum.toFloat() / count
+        }
+
+        val ridge = FloatArray(width * height)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val index = y * width + x
+                ridge[index] = gray[index] - boxMean(x, y)
+            }
+        }
+
+        val sorted = ridge.copyOf()
+        sorted.sort()
+        val threshold = max(sorted[(sorted.size * 0.98f).toInt().coerceIn(0, sorted.size - 1)], 4f)
+
+        var mask = BooleanArray(width * height) { ridge[it] > threshold }
+        // 膨胀 1px，让断续的边框连成整体
+        run {
+            val next = mask.copyOf()
+            for (y in 0 until height) {
+                for (x in 0 until width) {
+                    val index = y * width + x
+                    if (!mask[index]) continue
+                    if (x > 0) next[index - 1] = true
+                    if (x < width - 1) next[index + 1] = true
+                    if (y > 0) next[index - width] = true
+                    if (y < height - 1) next[index + width] = true
+                }
+            }
+            mask = next
+        }
+
+        val visited = BooleanArray(mask.size)
+        var bestScore = 0f
+        var bestX = -1
+        val stack = IntArray(mask.size)
+        for (start in mask.indices) {
+            if (!mask[start] || visited[start]) continue
+            var top = 0
+            stack[top++] = start
+            visited[start] = true
+            val pixels = ArrayList<Int>(128)
+            var minX = width
+            var maxX = -1
+            var minY = height
+            var maxY = -1
+            while (top > 0) {
+                val index = stack[--top]
+                pixels.add(index)
+                val px = index % width
+                val py = index / width
+                if (px < minX) minX = px
+                if (px > maxX) maxX = px
+                if (py < minY) minY = py
+                if (py > maxY) maxY = py
+                for (dy in -1..1) {
+                    for (dx in -1..1) {
+                        if (dx == 0 && dy == 0) continue
+                        val nx = px + dx
+                        val ny = py + dy
+                        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue
+                        val next = ny * width + nx
+                        if (mask[next] && !visited[next]) {
+                            visited[next] = true
+                            stack[top++] = next
+                        }
+                    }
+                }
+            }
+            if (pixels.size < 50) continue
+            val boxWidth = maxX - minX + 1
+            val boxHeight = maxY - minY + 1
+            if (boxWidth < 22 || boxHeight < 22 || boxWidth > 150 || boxHeight > 150) continue
+            val aspect = boxWidth.toFloat() / boxHeight
+            if (aspect < 0.3f || aspect > 3.0f) continue
+            // 缺口不会贴到图片边缘（排除画面底部的高光带、文字等）
+            if (minX <= width * 0.02f || maxX >= width * 0.98f) continue
+            if (minY <= height * 0.02f || maxY >= height * 0.95f) continue
+
+            var edgeSum = 0f
+            for (index in pixels) edgeSum += ridge[index]
+            val edgeMean = edgeSum / pixels.size
+            // 内部平均亮度（包围盒内、离边框 2px 以上）
+            var innerSum = 0L
+            var innerCount = 0
+            for (y in (minY + 2)..(maxY - 2)) {
+                for (x in (minX + 2)..(maxX - 2)) {
+                    val index = y * width + x
+                    if (mask[index]) continue
+                    innerSum += gray[index]
+                    innerCount++
+                }
+            }
+            if (innerCount < 30) continue
+            val innerMean = innerSum.toFloat() / innerCount
+            val contrast = edgeMean - (innerMean - boxMean(minX + boxWidth / 2, minY + boxHeight / 2))
+            val score = contrast * kotlin.math.sqrt(pixels.size.toFloat())
+            if (score > bestScore) {
+                bestScore = score
+                // 膨胀过 1px，补偿回来
+                bestX = (minX + 1).coerceIn(2, width - 2)
+            }
+        }
+        if (bestX < 0) return null
+        return GapMatch(bestX, bestScore, refined = false)
+    }
+
     /** 缺口匹配结果：偏移 + 置信度（边缘亮度 − 内部亮度）。 */
     data class GapMatch(
         val offsetPx: Int,

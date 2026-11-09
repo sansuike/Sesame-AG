@@ -4,12 +4,19 @@ import io.github.aoguai.sesameag.hook.keepalive.PersistentReconcileMode
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.util.DataStore
+import android.os.Handler
+import android.os.Looper
+import io.github.aoguai.sesameag.hook.captcha.CaptchaAutoSolver
+import io.github.aoguai.sesameag.hook.rpc.RiskControlGuard
+import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.util.Log.record
 import io.github.aoguai.sesameag.util.Notify
 import io.github.aoguai.sesameag.util.Notify.updateRunningStatus
 
 internal object ApplicationResumeCoordinator {
     private const val TAG = ApplicationHook.TAG
+    private const val PENDING_VERIFICATION_RETRY_DELAY_MS = 2_000L
+
     private const val AUTH_LIKE_AUTO_RECOVER_GUARD_MS: Long = 1500L
     private const val MODULE_FOREGROUND_RESUME_GUARD_MS: Long = 15_000L
     private const val TARGET_APP_FOREGROUND_KEY = "targetAppForeground"
@@ -54,6 +61,29 @@ internal object ApplicationResumeCoordinator {
         // 当前前台状态与“从后台返回”事件分开更新，由入口消费返回事件。
         hostAppForeground = true
         persistHostAppForeground(true)
+        schedulePendingVerificationRetry()
+    }
+
+    /**
+     * 后台期间出现过验证页时，回到前台补一次自动过滑块。
+     *
+     * 后台拿不到可交互的 WebView，注入没有意义；用户切回前台后验证页通常还在，
+     * 这时再试一次才是正确时机。延迟 2s 等 Activity/WebView 完成布局。
+     */
+    private fun schedulePendingVerificationRetry() {
+        if (BaseModel.captchaAutoSolve.value != true) return
+        if (!RiskControlGuard.hasPendingVerification()) return
+        runCatching {
+            Handler(Looper.getMainLooper()).postDelayed({
+                runCatching {
+                    if (!RiskControlGuard.hasPendingVerification()) return@postDelayed
+                    RiskControlGuard.consumePendingVerification()
+                    if (CaptchaAutoSolver.shouldAttempt()) {
+                        CaptchaAutoSolver.solveOnce("foreground_resume")
+                    }
+                }
+            }, PENDING_VERIFICATION_RETRY_DELAY_MS)
+        }.onFailure { record(TAG, "前台补验证调度失败: $it") }
     }
 
     fun consumeHostAppBackgrounded(): Boolean {

@@ -38,6 +38,12 @@ object CaptchaAutoSolver {
     private const val VERIFY_DELAY_MS = 1_500L
     private const val MIN_ATTEMPT_INTERVAL_MS = 60_000L
 
+    /** 拼图块匹配置信度门槛：低于它就认为拿到的是陈旧/错误拼图块。 */
+    private const val PIECE_TRUSTED_SCORE = 20f
+
+    /** 脊线检测置信度门槛。 */
+    private const val RIDGE_TRUSTED_SCORE = 60f
+
     private val running = AtomicBoolean(false)
     private val capabilityLogged = AtomicBoolean(false)
     private val jsErrorLogged = AtomicBoolean(false)
@@ -206,19 +212,21 @@ object CaptchaAutoSolver {
 
         val images = loadImages(located) ?: return log("背景图不可用，放弃")
         val bitmap = images.background
-        // 多个拼图块时逐个匹配，取置信度最高的结果
-        val match = images.pieces
+
+        // 三个独立估计器，任何一个都可能在某些图上失效，用共识规则收敛
+        val pieceMatch = images.pieces
             .mapNotNull { piece ->
                 runCatching { SliderCaptchaSolver.findGapByOutline(bitmap, piece) }.getOrNull()
-                    ?.also { log("轮廓匹配 piece=${piece.width}x${piece.height} x=${it.offsetPx} score=${"%.1f".format(it.score)} refined=${it.refined}") }
+                    ?.also { log("E1 轮廓匹配 piece=${piece.width}x${piece.height} x=${it.offsetPx} score=${"%.1f".format(it.score)}") }
             }
             .maxByOrNull { it.score }
-        val gapPx = match?.offsetPx
-            ?: SliderCaptchaSolver.findGapOffset(bitmap)?.also { log("缺口识别方式=列能量(降级) gapPx=$it") }
+        val ridgeMatch = runCatching { SliderCaptchaSolver.findGapByRidge(bitmap) }.getOrNull()
+            ?.also { log("E2 脊线检测 x=${it.offsetPx} score=${"%.1f".format(it.score)}") }
+        val columnMatch = runCatching { SliderCaptchaSolver.findGapOffset(bitmap) }.getOrNull()
+            ?.also { log("E3 列能量 x=$it") }
+
+        val gapPx = decideGap(pieceMatch, ridgeMatch, columnMatch)
             ?: return log("未识别出缺口位置，放弃")
-        if (match != null) {
-            log("缺口识别方式=轮廓匹配${if (match.refined) "+全分辨率精修" else ""} gapPx=$gapPx score=${"%.1f".format(match.score)}")
-        }
 
         val bgWidthCss = located.optDouble("bgW", 0.0).takeIf { it > 0 } ?: cssWidth
         val bgHeightCss = located.optDouble("bgH", 0.0)
@@ -227,7 +235,19 @@ object CaptchaAutoSolver {
                 "bgCss=${bgWidthCss.toInt()}x${bgHeightCss.toInt()}",
         )
 
-        val distanceCss = gapPx.toDouble() * (bgWidthCss / bitmap.width)
+        val distanceCssRaw = gapPx.toDouble() * (bgWidthCss / bitmap.width)
+        // 行程上限：滑轨宽度 − 把手宽度；超出说明识别偏了，收敛到上限并记录
+        val trackWidthCss = located.optDouble("trackW", 0.0)
+        val handleWidthCss = located.optDouble("w", 0.0)
+        val maxDistanceCss = if (trackWidthCss > 0 && handleWidthCss > 0) {
+            trackWidthCss - handleWidthCss
+        } else {
+            Double.MAX_VALUE
+        }
+        val distanceCss = distanceCssRaw.coerceAtMost(maxDistanceCss)
+        if (distanceCss != distanceCssRaw) {
+            log("距离超出行程，已收敛 distanceCss=${"%.1f".format(distanceCssRaw)} → ${"%.1f".format(distanceCss)}")
+        }
         val viewWidth = webViewView.width.toDouble().takeIf { it > 0 } ?: cssWidth
         val scale = viewWidth / cssWidth
         val distanceViewPx = (distanceCss * scale).toInt()
@@ -284,6 +304,50 @@ object CaptchaAutoSolver {
             url != beforeUrl -> log("页面已更换验证码：判定未通过并刷新（触摸有效，需要调轨迹/距离）")
             barW == 0 -> log("触摸未生效：页面进度条宽度仍为 0，说明 MotionEvent 没进渲染层")
         }
+    }
+
+    /**
+     * 三估计器共识。
+     *
+     * 背景：任一单独算法都会在某些图上失效（实测拼图块轮廓会被"陈旧拼图块"带偏，
+     * 脊线检测会被画面里的亮边干扰，列能量最不稳定）。
+     * 规则（三个真实样本验证通过）：
+     * 1. 拼图块置信度足够（≥[PIECE_TRUSTED_SCORE]）且与脊线相差 ≤10 → 取平均；
+     * 2. 拼图块置信度足够 → 用拼图块；
+     * 3. 否则脊线置信度足够 → 用脊线；
+     * 4. 最后退到列能量。
+     */
+    private fun decideGap(
+        piece: SliderCaptchaSolver.GapMatch?,
+        ridge: SliderCaptchaSolver.GapMatch?,
+        column: Int?,
+    ): Int? {
+        val pieceOk = piece != null && piece.score >= PIECE_TRUSTED_SCORE
+        val result = when {
+            pieceOk && ridge != null && kotlin.math.abs(piece!!.offsetPx - ridge.offsetPx) <= 10 -> {
+                val merged = (piece.offsetPx + ridge.offsetPx) / 2
+                log("缺口识别=共识(E1+E2) piece=${piece.offsetPx} ridge=${ridge.offsetPx} → $merged")
+                merged
+            }
+            pieceOk -> {
+                log("缺口识别=拼图轮廓 x=${piece!!.offsetPx} score=${"%.1f".format(piece.score)}")
+                piece.offsetPx
+            }
+            ridge != null && ridge.score >= RIDGE_TRUSTED_SCORE -> {
+                log("缺口识别=脊线 x=${ridge.offsetPx} score=${"%.1f".format(ridge.score)}（拼图块置信度不足）")
+                ridge.offsetPx
+            }
+            column != null -> {
+                log("缺口识别=列能量(降级) x=$column")
+                column
+            }
+            ridge != null -> {
+                log("缺口识别=脊线(低置信) x=${ridge.offsetPx}")
+                ridge.offsetPx
+            }
+            else -> null
+        }
+        return result
     }
 
     private fun waitForWebView(timeoutMs: Long = 10_000L): Any? {

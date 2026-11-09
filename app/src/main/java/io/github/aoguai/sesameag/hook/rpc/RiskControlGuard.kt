@@ -12,6 +12,7 @@ import io.github.aoguai.sesameag.hook.keepalive.PersistentReconcileMode
 import io.github.aoguai.sesameag.hook.keepalive.UnifiedScheduler
 import io.github.aoguai.sesameag.task.antForest.AntForestRpcCall
 import io.github.aoguai.sesameag.task.antSesameCredit.AntSesameCreditRpcCall
+import io.github.aoguai.sesameag.model.BaseModel
 import io.github.aoguai.sesameag.util.Log
 import io.github.aoguai.sesameag.util.Notify
 import io.github.aoguai.sesameag.util.RpcOfflineRisk
@@ -68,6 +69,9 @@ object RiskControlGuard {
      * 支付宝的风控是"按场景/接口"生效的，别的方法能通不代表被打的方法能通；
      * 不做隔离就会出现"探活通过 → 立刻重试同方法 → 又 1009"的来回撞门。
      */
+    private const val PENDING_VERIFICATION_TTL_MS = 30 * 60 * 1000L
+    private const val PENDING_NOTIFY_INTERVAL_MS = 5 * 60 * 1000L
+
     private const val METHOD_QUARANTINE_MS = 20 * 60_000L
 
     /** 短时间内反复命中风控时升级为硬拦截，避免每 40~60 秒撞一次。 */
@@ -81,6 +85,12 @@ object RiskControlGuard {
 
     private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineName("RiskControlGuard"))
     private val probeJob = AtomicReference<Job?>(null)
+
+    @Volatile
+    private var pendingVerificationAtMs: Long = 0L
+
+    @Volatile
+    private var lastPendingNotifyAtMs: Long = 0L
 
     @Volatile
     private var lastSignalAtMs: Long = 0L
@@ -210,6 +220,38 @@ object RiskControlGuard {
         pausedUserId = null
         pausedSessionEpoch = 0L
         lastSignalAtMs = 0L
+    }
+
+    /**
+     * 应用在后台时出现验证页：此时既拿不到可交互的 WebView，也无法可靠注入触摸，
+     * 记录一个"待验证"标记，等用户把支付宝切回前台后再尝试一次。
+     */
+    fun markPendingVerification(detail: String) {
+        pendingVerificationAtMs = System.currentTimeMillis()
+        trace("待验证标记: $detail")
+        if (BaseModel.riskPageAutoPause.value == true) {
+            val now = System.currentTimeMillis()
+            if (now - lastPendingNotifyAtMs >= PENDING_NOTIFY_INTERVAL_MS) {
+                lastPendingNotifyAtMs = now
+                runCatching {
+                    Notify.sendAlert(
+                        title = "需要完成验证",
+                        content = "后台任务触发了支付宝安全验证，请打开支付宝完成滑块或人脸验证。",
+                        launchTargetApp = true,
+                    )
+                }.onFailure { Log.printStackTrace(TAG, "待验证提醒发送失败", it) }
+            }
+        }
+    }
+
+    /** 是否存在尚未处理的"后台验证"标记（默认 30 分钟内有效）。 */
+    fun hasPendingVerification(): Boolean {
+        val at = pendingVerificationAtMs
+        return at > 0 && System.currentTimeMillis() - at <= PENDING_VERIFICATION_TTL_MS
+    }
+
+    fun consumePendingVerification() {
+        pendingVerificationAtMs = 0L
     }
 
     private fun startProbeCycle(
